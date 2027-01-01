@@ -406,7 +406,7 @@ impl FlutterGlHandler {
 
     /// Fences the raster context's work for this present. On failure the
     /// frame's samples are finished and released and the runtime is told.
-    fn present_gles_fence(&self) -> Option<OwnedFd> {
+    fn present_gles_fence(&self) -> Result<Option<OwnedFd>, ()> {
         let mut context = lock(&self.render_context);
         if !context.make_current() {
             drop(context);
@@ -419,7 +419,7 @@ impl FlutterGlHandler {
                 generation: self.generation,
                 reason,
             });
-            return None;
+            return Err(());
         }
         let gl = match self.ensure_gl() {
             Ok(gl) => gl,
@@ -434,11 +434,24 @@ impl FlutterGlHandler {
                     generation: self.generation,
                     reason,
                 });
-                return None;
+                return Err(());
             }
         };
         // The fence also follows the composer's submissions.
         self.gles_catch_up_on(context.display());
+        if !context
+            .display()
+            .extensions()
+            .iter()
+            .any(|extension| extension == "EGL_ANDROID_native_fence_sync")
+        {
+            // Software EGL (llvmpipe, kms_swrast) exposes EGL_KHR_fence_sync
+            // but cannot export a native sync_file. Complete the raster work
+            // synchronously and publish fence-less (the designed fallback).
+            debug!("EGL lacks EGL_ANDROID_native_fence_sync; publishing after glFinish");
+            self.gles_finish();
+            return Ok(None);
+        }
         let created_fence = {
             let _stage = RenderAuditCallbackTimer::new(
                 self.render_audit.as_ref(),
@@ -483,7 +496,7 @@ impl FlutterGlHandler {
                             generation: self.generation,
                             reason,
                         });
-                        return None;
+                        return Err(());
                     }
                 }
             }
@@ -500,10 +513,10 @@ impl FlutterGlHandler {
                     generation: self.generation,
                     reason,
                 });
-                return None;
+                return Err(());
             }
         };
-        fence
+        Ok(Some(fence))
     }
 }
 
@@ -1184,11 +1197,12 @@ impl OpenGlHandler for FlutterGlHandler {
                 // nothing on GLES to flush or fence.
                 Some(None) if !needs_blit && !has_transfer && !gles_after => None,
                 _ => match self.present_gles_fence() {
-                    Some(fence) => {
+                    Ok(Some(fence)) => {
                         self.composer_gles_fenced(&fence);
                         Some(fence)
                     }
-                    None => {
+                    Ok(None) => None,
+                    Err(()) => {
                         self.composer_wait_idle();
                         return false;
                     }
